@@ -29,11 +29,9 @@ import json
 import logging
 import os
 import fcntl
-import re
 import sys
 import textwrap
 from datetime import date, timedelta
-from html.parser import HTMLParser
 from pathlib import Path
 
 import requests
@@ -45,9 +43,61 @@ import requests
 # OpenAlex author IDs -> display name (dummy values, replace with your own).
 # IDs may be short ("A5000000001") or full URLs ("https://openalex.org/A5000000001").
 AUTHORS = {
-    "A5000000001": "Jane Doe",
-    "A5000000002": "John Smith",
-    "A5000000003": "Erika Mustermann",
+    "A5023181480": "Florian Kofler",
+    "A5066884630": "Kerstin Ritter",
+    "A5043130208": "Philipp Berens",
+    "A5043422612": "Ziwei Huang",
+    "A5003511001": "Amir Harris",
+    "A5046719904": "Shreyash Garg",
+    "A5007799077": "Mohammed Raees",
+    "A5119587261": "Julius Würzler",
+    "A5117291586": "Stella Namuganza",
+    "A5104344614": "Muthu Jeyanthi Prakash",
+    # "A0000000000": "Aleksejs Timčenko", # unknown
+    "A5098110919": "Kerol Djoumessi",
+    "A5066849683": "Lars Chen",
+    "A5012894482": "Georgia Koppe",
+    "A5132936623": "Xiaojun Zhou",
+    "A5036330569": "Stefanie Liebe",
+    "A5048169702": "Larisa Ivanova",
+    # "A0000000000": "Marina Lex", # unknown 
+    "A5001788459": "Kyra Kadhim",
+    "A5120862151": "Erik Großkopf",
+    "A5137548815": "Paula Buzduga",
+    "A5108912553": "Nys Tjade Siegel",
+    # "A5043130208": "Harini Sudha J G", # unknown
+    "A5016004563": "Sam Gijsen",
+    "A5075052497": "Simone Ebert",
+    "A5081336490": "Meghal Dani",
+    "A5045467405": "Jonathan Oesterle",
+    "A5133932181": "Suraj Yadav",
+    "A5103306761": "Julius Gervelmeyer",
+    "A5039935856": "Yahel Shwartz",
+    "A5164234717": "Azhar Akhmetova",
+    "A5042707303": "Samuel Ofosu Mensah",
+    # "A5046719904": "Ziqing Zhao", # unknown
+    "A5094028838": "Lydia Federmann",
+    "A5014308726": "Didem Stark",
+    "A5030631790": "Trang-Anh Estelle Nghiem",
+    "A5064917874": "Nicolas Münster",
+    "A5000408018": "Marc-André Schulz",
+    "A5073384333": "Sebastian Damrich",
+    "A5036139070": "Roshan Rane",
+    "A5057256445": "Marija Tochadse",
+    "A5038161329": "Serli Kopar",
+    # "A5066884630": "Florentin Beck", # unknown
+    # "A5043130208": "Chiu Yi Lam", # unknown
+    "A5084958623": "Jonas Beck",
+    "A5085123886": "Jan Lause",
+    "A5101753044": "Sarah Müller",
+    # "A5007799077": "Yu Leng", # unknown
+    "A5119532287": "Verena Jasmin Hallitschke",
+    # "A5003511001": "Sacha Sokolski", # unknown
+    "A5019086623": "Ifeoma Veronica Nwabufo",
+    "A5152480086": "Fabio Seel",
+    "A5033456763": "Christina Kulka",
+    "A5093468286": "Sebastian Oßner",
+    "A5090098834": "Felix Steinbauer",
 }
 
 # Since Feb 2026 OpenAlex wants a (free) API key: https://openalex.org/settings/api
@@ -182,18 +232,18 @@ def reconstruct_abstract(inverted_index) -> str:
 
 def author_names(work) -> list:
     """
-    Return the authors to print, in order, as (name, is_tracked) pairs.
-    Lists longer than MAX_AUTHORS_FULL keep only the first, second, tracked,
-    and last author(s); each run of skipped names becomes ("...", False).
+    Return the author names to print, in order. Tracked authors are marked
+    with '*'. Lists longer than MAX_AUTHORS_FULL keep only the first, second,
+    tracked, and last author(s); each run of skipped names becomes '...'.
     """
     names, tracked_idx = [], set()
     for i, a in enumerate(work.get("authorships", [])):
         author = a.get("author") or {}
         name = author.get("display_name") or a.get("raw_author_name") or "?"
-        tracked = short_id(author.get("id") or "") in TRACKED
-        if tracked:
+        if short_id(author.get("id") or "") in TRACKED:
+            name += "*"
             tracked_idx.add(i)
-        names.append((name, tracked))
+        names.append(name)
 
     n = len(names)
     if n <= MAX_AUTHORS_FULL:
@@ -203,25 +253,10 @@ def author_names(work) -> list:
     shortened, prev = [], -1
     for i in sorted(keep):
         if i > prev + 1:
-            shortened.append(("...", False))
+            shortened.append("...")
         shortened.append(names[i])
         prev = i
     return shortened
-
-
-def author_tokens(authors) -> list:
-    """
-    Turn (name, is_tracked) pairs into printable words for render_rich:
-    tracked authors are underlined, the separating commas are not.
-    """
-    tokens = []
-    for k, (name, tracked) in enumerate(authors):
-        styles = frozenset({UNDERLINE}) if tracked else frozenset()
-        words = [[(w, styles)] for w in name.split()] or [[("?", styles)]]
-        if k < len(authors) - 1:
-            words[-1].append((",", frozenset()))
-        tokens.extend(words)
-    return tokens
 
 
 # ============================================================
@@ -242,244 +277,6 @@ def save_state(seen: set):
 
 
 # ============================================================
-# Markup in titles and abstracts
-# ============================================================
-#
-# OpenAlex passes titles and abstracts through as the publishers deposited
-# them, so they can contain HTML (<i>, <b>, <sub>, <sup>), JATS XML
-# (<jats:italic>, <jats:title>, <jats:p>, <jats:sc>) or LaTeX (\emph{},
-# \textbf{}, $x^{2}$). A TM-T88 can print bold and underline, but has no
-# italics, sub- or superscript, so markup is mapped like this:
-#
-#   emphasis / italic   -> bold        (in the title, which is bold: underline)
-#   bold / strong       -> bold        (in the title: underline)
-#   underline           -> underline
-#   small caps          -> UPPERCASE
-#   superscript         -> ^x          (10^-3)
-#   subscript           -> plain       (CO2)
-#   section headings    -> bold, on their own line ("Background", "Methods")
-#   paragraphs, <br>    -> line break
-#   any other tag       -> removed, its text kept
-#   HTML entities       -> decoded     (&lt; -> <)
-
-EMPH, STRONG, UNDERLINE, SMALLCAPS, SUP, SUB, HEADING = (
-    "em", "strong", "u", "sc", "sup", "sub", "heading")
-
-TAG_STYLES = {
-    "i": EMPH, "em": EMPH, "italic": EMPH, "emph": EMPH,
-    "b": STRONG, "strong": STRONG, "bold": STRONG,
-    "u": UNDERLINE, "ins": UNDERLINE, "underline": UNDERLINE,
-    "sc": SMALLCAPS, "smallcaps": SMALLCAPS,
-    "sup": SUP, "superscript": SUP,
-    "sub": SUB, "subscript": SUB,
-    "title": HEADING, "h1": HEADING, "h2": HEADING, "h3": HEADING,
-    "h4": HEADING, "h5": HEADING, "h6": HEADING,
-}
-BLOCK_TAGS = {"p", "div", "sec", "li", "list-item", "list", "ul", "ol", "br",
-              "abstract", "trans-abstract", "disp-quote", "title",
-              "h1", "h2", "h3", "h4", "h5", "h6"}
-
-# LaTeX commands with a {argument} that map onto the HTML tags above
-LATEX_STYLES = {
-    "emph": "i", "textit": "i", "textsl": "i", "mathit": "i",
-    "textbf": "b", "mathbf": "b", "boldsymbol": "b",
-    "underline": "u", "uline": "u",
-    "textsc": "sc",
-    "textsuperscript": "sup", "textsubscript": "sub",
-}
-LATEX_ESCAPES = set("%&$_#{}")
-BREAK = "BREAK"  # token marking a paragraph break
-
-
-def latex_to_html(text: str) -> str:
-    """Translate the LaTeX markup that shows up in abstracts into HTML tags."""
-    out, i, n, math = [], 0, len(text), False
-
-    def group_end(start):
-        """Index of the '}' matching the '{' at `start`."""
-        depth = 0
-        for j in range(start, n):
-            if text[j] == "\\":
-                continue
-            if text[j] == "{" and (j == 0 or text[j - 1] != "\\"):
-                depth += 1
-            elif text[j] == "}" and text[j - 1] != "\\":
-                depth -= 1
-                if depth == 0:
-                    return j
-        return n - 1
-
-    while i < n:
-        c = text[i]
-        if c == "\\" and i + 1 < n:
-            if text[i + 1] in LATEX_ESCAPES:          # \% \& \$ ...
-                out.append(text[i + 1])
-                i += 2
-                continue
-            m = re.match(r"[A-Za-z]+", text[i + 1:])
-            if not m:                                 # \\ or similar
-                i += 2
-                continue
-            name = m.group(0)
-            j = i + 1 + len(name)
-            k = j
-            while k < n and text[k] == " ":
-                k += 1
-            if k < n and text[k] == "{":             # \cmd{argument}
-                close = group_end(k)
-                inner = latex_to_html(text[k + 1:close])
-                tag = LATEX_STYLES.get(name)
-                out.append(f"<{tag}>{inner}</{tag}>" if tag else inner)
-                i = close + 1
-            else:                                     # \alpha -> alpha
-                out.append(name)
-                i = j
-        elif c == "$":
-            math = not math
-            i += 2 if text[i:i + 2] == "$$" else 1
-        elif math and c in "^_" and i + 1 < n:       # x^{2}, x_1
-            tag = "sup" if c == "^" else "sub"
-            if text[i + 1] == "{":
-                close = group_end(i + 1)
-                inner = latex_to_html(text[i + 2:close])
-                i = close + 1
-            else:
-                inner = text[i + 1]
-                i += 2
-            out.append(f"<{tag}>{inner}</{tag}>")
-        elif c in "{}" and (math or "\\" in text):   # bare grouping braces
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-class _MarkupParser(HTMLParser):
-    """Turns HTML/JATS markup into ('text', str, styles) items and BREAKs."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.items = []
-        self.active = {}
-
-    @staticmethod
-    def _name(tag):
-        return tag.rsplit(":", 1)[-1].lower()   # jats:italic -> italic
-
-    def handle_starttag(self, tag, attrs):
-        name = self._name(tag)
-        if name in BLOCK_TAGS:
-            self.items.append(BREAK)
-        if name in TAG_STYLES:
-            style = TAG_STYLES[name]
-            self.active[style] = self.active.get(style, 0) + 1
-
-    def handle_endtag(self, tag):
-        name = self._name(tag)
-        if name in TAG_STYLES:
-            style = TAG_STYLES[name]
-            self.active[style] = max(0, self.active.get(style, 0) - 1)
-        if name in BLOCK_TAGS:
-            self.items.append(BREAK)
-
-    def handle_startendtag(self, tag, attrs):
-        if self._name(tag) in BLOCK_TAGS:
-            self.items.append(BREAK)
-
-    def handle_data(self, data):
-        styles = frozenset(s for s, count in self.active.items() if count > 0)
-        self.items.append(("text", data, styles))
-
-
-def parse_markup(text: str) -> list:
-    """
-    Parse a title or abstract into tokens: each token is either BREAK or a
-    word, given as a list of (fragment, styles) pairs. A word can have several
-    fragments, e.g. 'CO<sub>2</sub>' is one word with two fragments.
-    """
-    if not text:
-        return []
-    if "\\" in text or "$" in text:
-        text = latex_to_html(text)
-
-    parser = _MarkupParser()
-    parser.feed(text)
-    parser.close()
-
-    tokens, word = [], []
-
-    def end_word():
-        nonlocal word
-        if word:
-            tokens.append(word)
-            word = []
-
-    for item in parser.items:
-        if item == BREAK:
-            end_word()
-            if tokens and tokens[-1] != BREAK:
-                tokens.append(BREAK)
-            continue
-        _, data, styles = item
-        if SMALLCAPS in styles:
-            data = data.upper()
-        if SUP in styles and data.strip():
-            data = "^" + data.strip()
-        for part in re.split(r"(\s+)", data):
-            if not part:
-                continue
-            if part.isspace():
-                end_word()
-            else:
-                word.append((part, styles))
-    end_word()
-
-    while tokens and tokens[0] == BREAK:
-        tokens.pop(0)
-    while tokens and tokens[-1] == BREAK:
-        tokens.pop()
-
-    # Drop a redundant leading "Abstract" / "Abstract:" label
-    if tokens and tokens[0] != BREAK:
-        first = "".join(f for f, _ in tokens[0]).rstrip(":.").lower()
-        if first == "abstract":
-            tokens.pop(0)
-            while tokens and tokens[0] == BREAK:
-                tokens.pop(0)
-    return tokens
-
-
-def word_len(word) -> int:
-    return sum(len(translit(f)) for f, _ in word)
-
-
-def truncate_tokens(tokens, limit: int = MAX_ABSTRACT_CHARS) -> list:
-    """Keep at most `limit` visible characters, ending on a word plus '...'."""
-    total = sum(1 if t == BREAK else word_len(t) + 1 for t in tokens) - 1
-    if total <= limit:
-        return tokens
-
-    kept, used = [], 0
-    for t in tokens:
-        cost = 1 if t == BREAK else word_len(t) + (1 if kept else 0)
-        if used + cost > limit - 3:
-            break
-        kept.append(t)
-        used += cost
-    while kept and kept[-1] == BREAK:
-        kept.pop()
-    if not kept:
-        return []
-
-    last = list(kept[-1])
-    frag, styles = last[-1]
-    last[-1] = (frag.rstrip(",;:.") + "...", styles)
-    kept[-1] = last
-    return kept
-
-
-# ============================================================
 # Printing
 # ============================================================
 
@@ -489,180 +286,82 @@ except ImportError:
     unidecode = None
 
 
-def translit(text: str) -> str:
+def clean(text: str) -> str:
     """Thermal printers have limited code pages; transliterate if possible."""
+    text = " ".join((text or "").split())
     return unidecode(text) if unidecode else text
 
 
-def clean(text: str) -> str:
-    return translit(" ".join((text or "").split()))
+def truncate(text: str, limit: int = MAX_ABSTRACT_CHARS) -> str:
+    """Cut text to `limit` characters at a word boundary, adding '...'."""
+    text = clean(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 3].rsplit(" ", 1)[0].rstrip(" ,;:.")
+    return cut + "..."
 
 
 def wrap(text: str) -> str:
     return textwrap.fill(clean(text), width=TEXT_WIDTH) + "\n"
 
 
-class PrinterOut:
-    """ESC/POS output; only sends style commands when the style changes."""
-
-    def __init__(self):
-        from escpos.printer import Usb
-        self.p = Usb(PRINTER_VENDOR_ID, PRINTER_PRODUCT_ID, 0,
-                     profile=PRINTER_PROFILE)
-        self.state = None
-        self.align = "left"
-
-    def _apply(self, bold, underline):
-        # Always pass every setting: python-escpos 2.x resets unspecified ones
-        state = (self.align, bold, underline)
-        if state != self.state:
-            self.p.set(align=self.align, bold=bold, underline=1 if underline else 0)
-            self.state = state
-
-    def set_align(self, align):
-        self.align = align
-        self._apply(False, False)
-
-    def text(self, s, bold=False, underline=False):
-        self._apply(bold, underline)
-        self.p.text(translit(s))
-
-    def image(self, path):
-        self.p.image(path)
-
-    def qr(self, data):
-        self.p.qr(data, size=QR_SIZE)
-
-    def finish(self):
-        try:
-            self.p.cut()
-        finally:
-            self.p.close()
-
-
-class ConsoleOut:
-    """--dry-run output: bold and underline shown with terminal colors."""
-
-    def set_align(self, align):
-        pass
-
-    def text(self, s, bold=False, underline=False):
-        codes = ("\033[1m" if bold else "") + ("\033[4m" if underline else "")
-        s = translit(s)
-        sys.stdout.write(f"{codes}{s}\033[0m" if codes else s)
-
-    def image(self, path):
-        print("=" * TEXT_WIDTH)
-        print(f"[header image: {path}]")
-
-    def qr(self, data):
-        print(f"[QR: {data}]")
-
-    def finish(self):
-        print("=" * TEXT_WIDTH)
-
-
-def printer_style(styles, in_title: bool):
-    """Map markup styles to the (bold, underline) the printer can do."""
-    emphasised = bool(styles & {EMPH, STRONG, HEADING})
-    if in_title:
-        return True, emphasised or UNDERLINE in styles
-    return emphasised, UNDERLINE in styles
-
-
-def split_long_word(word, width):
-    """Hard-split words longer than a line (e.g. long URLs)."""
-    if word_len(word) <= width:
-        return [word]
-    pieces, current, length = [], [], 0
-    for frag, styles in word:
-        frag = translit(frag)
-        while frag:
-            room = width - length
-            current.append((frag[:room], styles))
-            length += len(frag[:room])
-            frag = frag[room:]
-            if length == width:
-                pieces.append(current)
-                current, length = [], 0
-    if current:
-        pieces.append(current)
-    return pieces
-
-
-def layout(tokens, width=TEXT_WIDTH):
-    """Greedy line filling; returns a list of lines, each a list of words."""
-    lines, line, length = [], [], 0
-    for t in tokens:
-        if t == BREAK:
-            lines.append(line)
-            line, length = [], 0
-            continue
-        for word in split_long_word(t, width):
-            wl = word_len(word)
-            if line and length + 1 + wl > width:
-                lines.append(line)
-                line, length = [], 0
-            length += wl + (1 if line else 0)
-            line.append(word)
-    if line:
-        lines.append(line)
-    return lines
-
-
-def render_rich(out, tokens, in_title=False):
-    base = (True, False) if in_title else (False, False)
-    for line in layout(tokens):
-        prev = None
-        for word in line:
-            first = printer_style(word[0][1], in_title)
-            if prev is not None:
-                # Keep the space styled only if both neighbours share a style
-                out.text(" ", *(prev if prev == first else base))
-            for frag, styles in word:
-                out.text(frag, *printer_style(styles, in_title))
-            prev = printer_style(word[-1][1], in_title)
-        out.text("\n", *base)
+def open_printer(dry_run: bool):
+    if dry_run:
+        from escpos.printer import Dummy
+        return Dummy()
+    from escpos.printer import Usb
+    return Usb(PRINTER_VENDOR_ID, PRINTER_PRODUCT_ID, 0, profile=PRINTER_PROFILE)
 
 
 def print_work(work, dry_run: bool = False):
-    title = parse_markup(work.get("display_name") or "(untitled)")
+    title = work.get("display_name") or "(untitled)"
     authors = author_names(work)
     pub_date = work.get("publication_date") or "unknown"
-    abstract = truncate_tokens(parse_markup(
-        reconstruct_abstract(work.get("abstract_inverted_index"))))
+    abstract = truncate(reconstruct_abstract(work.get("abstract_inverted_index")))
     doi = work.get("doi")  # already a full https://doi.org/... URL
     link = doi or work["id"]
 
-    out = ConsoleOut() if dry_run else PrinterOut()
+    if dry_run:
+        print("=" * TEXT_WIDTH)
+        print(f"[header image: {HEADER_IMAGE}]")
+        print(wrap(title))
+        print(wrap(", ".join(authors)))
+        print(f"Published: {pub_date}\n")
+        print(wrap(abstract or "(no abstract available)"))
+        print(f"[QR: {link}]")
+        print("=" * TEXT_WIDTH)
+        return
+
+    p = open_printer(dry_run)
     try:
-        out.set_align("center")
-        out.image(HEADER_IMAGE)
-        out.text("\n")
+        p.set(align="center")
+        p.image(HEADER_IMAGE)
+        p.text("\n")
 
-        out.set_align("left")
-        render_rich(out, title, in_title=True)
-        out.text("\n")
+        p.set(align="left", bold=True, double_height=False)
+        p.text(wrap(title))
+        p.set(align="left", bold=False)
+        p.text("\n")
 
-        render_rich(out, author_tokens(authors))
-        out.text("\n")
+        p.text(wrap(", ".join(authors)))
+        p.text("\n")
 
-        out.text("Published: ", bold=True)
-        out.text(f"{pub_date}\n")
-        out.text("-" * TEXT_WIDTH + "\n")
+        p.set(bold=True)
+        p.text("Published: ")
+        p.set(bold=False)
+        p.text(f"{pub_date}\n")
+        p.text("-" * TEXT_WIDTH + "\n")
 
-        if abstract:
-            render_rich(out, abstract)
-        else:
-            out.text("(no abstract available)\n")
-        out.text("\n")
+        p.text(wrap(abstract or "(no abstract available)"))
 
-        out.set_align("center")
-        out.qr(link)
-        out.text(wrap(doi.replace("https://doi.org/", "doi:") if doi else link))
-        out.set_align("left")
+        p.set(align="center")
+        p.qr(link, size=QR_SIZE)
+        p.text(wrap(doi.replace("https://doi.org/", "doi:") if doi else link))
+        p.set(align="left")
+
+        p.cut()
     finally:
-        out.finish()
+        p.close()
 
 
 # ============================================================
